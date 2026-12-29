@@ -5,7 +5,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: unzip -o kith-v6-kit.zip
       - uses: actions/checkout@v4
         with: { repository: velo345/velo-client, ref: 85919bfe46f835051c5746aac54c8a45c23ba701, path: velo }
       - uses: actions/setup-java@v4
