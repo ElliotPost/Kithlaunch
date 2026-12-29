@@ -122,4 +122,24 @@ at_start(CAT,r'public static Path file\(String sha256, boolean allowPreview\)','
 at_start('network/VeloUserRegistry.java',r'public static String capeIdFor\(UUID uuid, String username\)','if (%s.isKontributer(username)) return "kith:kontributer";'%K)
 at_start('cosmetics/RemoteCapeCache.java',r'public static Optional<CapeDefinition> resolve\(String capeId\)','if ("kith:kontributer".equals(capeId)) return KithCapes.kontributer();')
 at_start('VeloClientMod.java',r'public void onInitializeClient\(\)',K+'.init();')
+# New Year Mode replaces Velo's Christmas Mode and Winter Mode
+shutil.rmtree(C.parent/'dev/christmas')
+for f in ['dev/mixin/ChristmasSnowMixin.java','dev/mixin/ChristmasHideStandMixin.java']:
+    (C.parent/f).unlink()
+shutil.rmtree(res/'resourcepacks/velo_christmas')
+shutil.rmtree(res/'assets/velo-client/textures/christmas')
+def cut(p,pattern,new='',count=1):
+    t=p.read_text(encoding='utf-8')
+    t,n=re.subn(pattern,new,t)
+    assert n==count, '%s: %d matches for %s'%(p.name,n,pattern)
+    p.write_text(t,encoding='utf-8')
+cut(res/'velo-client.features.mixins.json',r'\s*"Christmas(?:HideStand|Snow)Mixin",?','',2)
+cut(C/'modules/performance/ParallelExtract.java',r',\s*// dev Christmas:[^\n]*\s*"ChristmasHideStandMixin"\);',');')
+cut(C.parent/'dev/VeloDev.java',r'(?:[ \t]*[^\n]*dev\.christmas\.[^\n]*\n)+',
+    '\t\tModuleRegistry.register(new net.veloclient.velo.dev.newyear.NewYearModule());\n'
+    '\t\tnet.veloclient.velo.dev.newyear.NewYearModule.register();\n')
+cut(root/'src/main/java/net/veloclient/velo/module/Module.java',r'"christmas"','"new-year-mode"')
+(C.parent/'dev/newyear').mkdir()
+for f in ('NewYearModule.java','NewYearFireworks.java'):
+    shutil.copy(here/'java'/f,C.parent/'dev/newyear'/f)
 print('Kith rebrand applied')
