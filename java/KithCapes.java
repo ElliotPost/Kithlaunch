@@ -6,6 +6,8 @@ import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.text.Text;
+import net.minecraft.util.Identifier;
+import net.veloclient.velo.client.kith.KithPlus;
 import com.mojang.brigadier.arguments.StringArgumentType;
 
 import java.io.ByteArrayInputStream;
@@ -21,16 +23,20 @@ import java.nio.file.StandardCopyOption;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 
 /** Kith: offline cosmetics, cape downloads and the Kontributer cape. */
 public final class KithCapes {
 	private static final String LIST = "https://raw.githubusercontent.com/ElliotPost/Kithlaunch/main/contributors.json";
-	private static final String ID = "kith_kontributer", NAME = "Kontributer";
+	private static final String ID = "kith_kontributer", NAME = "Kontributer", KEY = "kontributer";
+	/** sourceItemId of the still (first frame) copy of a cape, worn by players without Kith+. */
+	private static final String STILL = "kith_still:";
 	private static final HttpClient HTTP = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NORMAL).build();
 	private static final Map<String, Path> HAVE = new ConcurrentHashMap<>();
 	private static volatile Set<String> contributors = Set.of();
-	private static volatile boolean fetched;
 	private static CapeDefinition shared;
+	private static JsonObject capes;
+	private static final Set<String> pending = new HashSet<>();
 
 	private KithCapes() {
 	}
@@ -91,8 +97,7 @@ public final class KithCapes {
 			Set<String> names = new HashSet<>();
 			JsonParser.parseString(r.body()).getAsJsonArray().forEach(e -> names.add(e.getAsString().toLowerCase(Locale.ROOT)));
 			contributors = names;
-			fetched = true;
-		});
+		}).exceptionally(e -> null);
 	}
 
 	private static void say(String message) {
@@ -102,6 +107,66 @@ public final class KithCapes {
 		});
 	}
 
+	private static synchronized JsonObject capes() {
+		if (capes == null) {
+			capes = JsonParser.parseString(text("/kith/capes.json")).getAsJsonObject();
+		}
+		return capes;
+	}
+
+	/** Every cape of /kithcape, Kontributer first. */
+	public static List<String> ids() {
+		List<String> ids = new ArrayList<>();
+		ids.add(KEY);
+		ids.addAll(capes().keySet());
+		return ids;
+	}
+
+	public static boolean isKontributerCape(String id) {
+		return KEY.equals(id);
+	}
+
+	public static boolean mayWearKontributer() {
+		return isKontributer(MinecraftClient.getInstance().getSession().getUsername());
+	}
+
+	public static String name(String id) {
+		return KEY.equals(id) ? NAME : capes().getAsJsonObject(id).get("name").getAsString();
+	}
+
+	/** The cape's still picture, packed in the jar. */
+	public static Identifier picture(String id) {
+		return Identifier.of("velo-client", "textures/kith/" + id + ".png");
+	}
+
+	/** Whether the worn cape (its sourceItemId) is this one, moving or still. */
+	public static boolean isWorn(String id, String source) {
+		return source != null && (KEY.equals(id) ? source.equals(ID) : source.equals(id) || source.equals(STILL + id));
+	}
+
+	private static final Set<String> making = new HashSet<>();
+
+	/**
+	 * What may really be worn: Kontributer only for contributors, anything animated only with Kith+ (a Kith cape falls
+	 * back to its still copy). Null = wear nothing. The saved pick is left alone, so it comes back with the perk.
+	 */
+	static CapeDefinition allowed(CapeDefinition d) {
+		if (d == null) return null;
+		String source = d.sourceItemId();
+		if (ID.equals(source)) return mayWearKontributer() ? d : null;
+		if (!d.animated() || KithPlus.member()) return d;
+		if (source == null || !capes().has(source)) return null;
+		CapeDefinition still = saved(STILL + source);
+		if (still == null && making.add(source)) {
+			// not from in here: this is asked while the cape library is being read
+			MinecraftClient.getInstance().send(() -> {
+				still(source);
+				making.remove(source);
+			});
+		}
+		return still;
+	}
+
 	private static CapeDefinition saved(String sourceId) {
 		for (CapeDefinition d : CapeManager.allBundles().values()) {
 			if (sourceId.equals(d.sourceItemId())) return d;
@@ -109,66 +174,82 @@ public final class KithCapes {
 		return null;
 	}
 
-	private static void wear(String id, String name, byte[] gif) {
+	private static CapeDefinition still(String id) {
+		CapeDefinition d = saved(STILL + id);
+		if (d != null) return d;
 		try {
-			CapeDefinition d = saved(id);
-			if (d == null) {
-				d = CapeManager.importAnimatedGif(name, new ByteArrayInputStream(gif), CapePhysicsPreset.defaults(), id);
-			}
-			CapeManager.equip(d.id());
-			say("Now wearing " + name);
+			return CapeManager.importCommunity(name(id), resource("/assets/velo-client/textures/kith/" + id + ".png"), false, STILL + id);
 		} catch (Exception e) {
-			say("Couldn't load " + name);
+			return null;
 		}
 	}
 
-	private static void pick(String id) {
-		MinecraftClient mc = MinecraftClient.getInstance();
-		if (id.equalsIgnoreCase(NAME)) {
-			if (isKontributer(mc.getSession().getUsername())) mc.execute(() -> wear(ID, NAME, resource("/kith/kontributer.gif")));
-			else say(NAME + " is locked");
+	private static void wear(String id, String source, byte[] gif, Consumer<String> say, Runnable done) {
+		try {
+			CapeDefinition d = saved(source);
+			if (d == null) {
+				d = CapeManager.importAnimatedGif(name(id), new ByteArrayInputStream(gif), CapePhysicsPreset.defaults(), source);
+			}
+			CapeManager.equip(d.id());
+			say.accept("Now wearing " + name(id));
+		} catch (Exception e) {
+			say.accept("Couldn't load " + name(id));
+		}
+		done.run();
+	}
+
+	/** Puts a cape on, downloading the animation first if needed. Call on the client thread. */
+	public static void select(String id, Consumer<String> say, Runnable done) {
+		CapeManager.loadLibrary();
+		if (KEY.equalsIgnoreCase(id)) {
+			if (mayWearKontributer()) wear(KEY, ID, resource("/kith/kontributer.gif"), say, done);
+			else say.accept(NAME + " is locked");
 			return;
 		}
-		JsonObject capes = JsonParser.parseString(text("/kith/capes.json")).getAsJsonObject();
-		if (!capes.has(id)) {
-			say("Unknown cape. Type /kithcape and a space to see the list");
+		if (!capes().has(id)) {
+			say.accept("Unknown cape. Type /kithcape and a space to see the list");
 			return;
 		}
-		JsonObject cape = capes.getAsJsonObject(id);
-		String name = cape.get("name").getAsString();
+		if (!KithPlus.member()) {
+			CapeDefinition d = still(id);
+			if (d == null) {
+				say.accept("Couldn't load " + name(id));
+				return;
+			}
+			CapeManager.equip(d.id());
+			say.accept("Wearing " + name(id) + " (still - animation is Kith+)");
+			done.run();
+			return;
+		}
 		if (saved(id) != null) {
-			mc.execute(() -> wear(id, name, null));
+			wear(id, id, null, say, done);
 			return;
 		}
-		say("Downloading " + name + "...");
-		get(cape.get("url").getAsString(), HttpResponse.BodyHandlers.ofByteArray()).thenAccept(r -> {
-			if (r.statusCode() == 200) mc.execute(() -> wear(id, name, r.body()));
-			else say("Download failed");
-		}).exceptionally(e -> {
-			say("Download failed");
-			return null;
-		});
+		if (!pending.add(id)) return;
+		say.accept("Downloading " + name(id) + "...");
+		MinecraftClient mc = MinecraftClient.getInstance();
+		get(capes().getAsJsonObject(id).get("url").getAsString(), HttpResponse.BodyHandlers.ofByteArray()).whenComplete((r, error) -> mc.execute(() -> {
+			pending.remove(id);
+			if (error == null && r.statusCode() == 200) wear(id, id, r.body(), say, done);
+			else say.accept("Download failed");
+		}));
 	}
 
 	public static void init() {
 		refreshList();
+		KithPlus.refresh();
 		ClientCommandRegistrationCallback.EVENT.register((dispatcher, access) -> dispatcher.register(
 				ClientCommandManager.literal("kithcape").then(ClientCommandManager.argument("cape", StringArgumentType.word())
 						.suggests((context, builder) -> {
 							String typed = builder.getRemaining().toLowerCase(Locale.ROOT);
-							List<String> ids = new ArrayList<>(JsonParser.parseString(text("/kith/capes.json")).getAsJsonObject().keySet());
-							if (isKontributer(MinecraftClient.getInstance().getSession().getUsername())) ids.add("kontributer");
-							ids.stream().filter(i -> i.startsWith(typed)).forEach(builder::suggest);
+							ids().stream().filter(i -> i.startsWith(typed) && (!KEY.equals(i) || mayWearKontributer()))
+									.forEach(builder::suggest);
 							return builder.buildFuture();
 						})
 						.executes(context -> {
-							String id = StringArgumentType.getString(context, "cape");
-							// once the list is known, a removed contributor loses the saved cape
-							CapeDefinition old = saved(ID);
-							if (old != null && fetched && !isKontributer(MinecraftClient.getInstance().getSession().getUsername())) {
-								CapeManager.delete(old.id());
-							}
-							pick(id);
+							KithPlus.refresh();
+							select(StringArgumentType.getString(context, "cape"), KithCapes::say, () -> {
+							});
 							return 1;
 						}))));
 	}
