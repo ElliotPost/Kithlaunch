@@ -163,6 +163,8 @@ try:
 except ImportError:
     import subprocess
     subprocess.check_call([sys.executable,'-m','pip','install','--quiet','--break-system-packages','pillow'])
+    import site, importlib
+    site.addsitedir(site.getusersitepackages()); importlib.invalidate_caches()  # pip made a folder Python hadn't seen
     from PIL import Image
 thumbs=out/'textures/kith'; thumbs.mkdir(parents=True,exist_ok=True)
 def thumb(src,name):
